@@ -1,4 +1,5 @@
 import {
+	chmodSync,
 	mkdirSync,
 	realpathSync,
 	rmSync,
@@ -9,7 +10,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { buildDiff } from "../src/diff.js";
+import { buildDiff, getPathComparisonKey, normalizePath } from "../src/diff.js";
 
 let tmpDir: string;
 
@@ -304,15 +305,15 @@ describe("buildDiff — canonical path identity", () => {
 		expect(result?.path).toBe(join(homedir(), name));
 	});
 
-	it("strips an @ prefix", async () => {
-		mkdirSync(join(tmpDir, "src"), { recursive: true });
-		writeFileSync(join(tmpDir, "src", "x.lua"), "old\n", "utf-8");
+	it("keeps a leading @ as written", async () => {
+		mkdirSync(join(tmpDir, "@src"), { recursive: true });
+		writeFileSync(join(tmpDir, "@src", "x.lua"), "old\n", "utf-8");
 		const result = await buildDiff(
 			"write",
 			{ path: "@src/x.lua", content: "new\n" },
 			tmpDir,
 		);
-		expect(result?.path).toBe(join(tmpDir, "src", "x.lua"));
+		expect(result?.path).toBe(join(tmpDir, "@src", "x.lua"));
 		expect(result?.diff).toContain("-old");
 	});
 
@@ -349,8 +350,8 @@ describe("buildDiff — canonical path identity", () => {
 });
 
 describe("buildDiff — canonical path identity (pi parity)", () => {
-	// Space variants pi's `normalizePath` collapses to U+0020
-	// (dist/utils/paths.js: `UNICODE_SPACES`).
+	// pi 1.11.0 `normalizePath` and `getMutationQueueKey` keep Unicode spaces
+	// as written instead of collapsing them to U+0020.
 	const spaceVariants: Array<[string, string]> = [
 		["nbsp", "\u00A0"],
 		["en", "\u2002"],
@@ -359,17 +360,17 @@ describe("buildDiff — canonical path identity (pi parity)", () => {
 	];
 
 	for (const [label, space] of spaceVariants) {
-		it(`collapses a ${label} space to a plain space`, async () => {
+		it(`keeps a ${label} space as written`, async () => {
 			const filename = `space ${label}.txt`;
-			const canonical = writeFile(filename, "old\n");
+			writeFile(filename, "old\n");
 			const variant = join(tmpDir, filename.replace(" ", space));
 			const result = await buildDiff(
 				"write",
 				{ path: variant, content: "new\n" },
 				tmpDir,
 			);
-			expect(result?.path).toBe(canonical);
-			expect(result?.diff).toContain("-old");
+			expect(result?.path).toBe(variant);
+			expect(result?.diff).toContain("+new");
 		});
 	}
 
@@ -385,26 +386,26 @@ describe("buildDiff — canonical path identity (pi parity)", () => {
 		expect(result?.diff).toContain("-old");
 	});
 
-	it("normalizes unicode spaces before file:// decoding", async () => {
+	it("keeps unicode spaces in a file:// URL as decoded", async () => {
 		const file = writeFile("url nbsp.txt", "old\n");
-		// Literal NBSP inside the URL collapses first, then decodes.
+		// Literal NBSP inside the URL stays as written through decoding.
 		const raw = `file://${file.replace(" ", "\u00A0")}`;
 		const result = await buildDiff(
 			"write",
 			{ path: raw, content: "new\n" },
 			tmpDir,
 		);
-		expect(result?.path).toBe(file);
+		expect(result?.path).toBe(file.replace(" ", "\u00A0"));
 	});
 
-	it("combines @-strip and tilde expansion", async () => {
+	it("keeps a leading @ before tilde expansion", async () => {
 		const name = `.pi-bridge-diff-at-tilde-${process.pid}.lua`;
 		const result = await buildDiff(
 			"write",
 			{ path: `@~/${name}`, content: "x\n" },
 			tmpDir,
 		);
-		expect(result?.path).toBe(join(homedir(), name));
+		expect(result?.path).toBe(join(tmpDir, "@~", name));
 	});
 
 	it("keeps the ENOENT fallback for nonexistent unicode-space paths", async () => {
@@ -413,6 +414,153 @@ describe("buildDiff — canonical path identity (pi parity)", () => {
 			{ path: join(tmpDir, "ghost\u00A0dir", "x.lua"), content: "x\n" },
 			tmpDir,
 		);
-		expect(result?.path).toBe(join(tmpDir, "ghost dir", "x.lua"));
+		expect(result?.path).toBe(join(tmpDir, "ghost\u00A0dir", "x.lua"));
+	});
+
+	// pi's edit lookup (dist/core/tools/path-utils.js `readCandidates`):
+	// as-written first, then the macOS spelling variants, then the path with
+	// its Unicode spaces as plain ones — first existing entry wins.
+	describe("edit spelling fallback (pi parity)", () => {
+		it("finds the plain-space entry when only that spelling exists", async () => {
+			const file = writeFile("space plain.txt", "old\n");
+			const variant = join(
+				tmpDir,
+				file.replace(/.*\//, "").replace(" ", "\u00A0"),
+			);
+			const result = await buildDiff(
+				"edit",
+				{ path: variant, oldText: "old", newText: "new" },
+				tmpDir,
+			);
+			expect(result?.path).toBe(file);
+			expect(result?.diff).toContain("-old");
+		});
+
+		it("prefers the as-written entry when it exists", async () => {
+			const written = writeFile("space\u00A0nbsp.txt", "old\n");
+			writeFile("space nbsp.txt", "other\n");
+			const result = await buildDiff(
+				"edit",
+				{ path: written, oldText: "old", newText: "new" },
+				tmpDir,
+			);
+			expect(result?.path).toBe(written);
+			expect(result?.diff).toContain("-old");
+		});
+
+		it("finds the NFD on-disk name from a precomposed input", async () => {
+			const file = writeFile("caf\u0065\u0301.txt", "old\n");
+			const result = await buildDiff(
+				"edit",
+				{ path: join(tmpDir, "caf\u00E9.txt"), oldText: "old", newText: "new" },
+				tmpDir,
+			);
+			expect(result?.path).toBe(file);
+			expect(result?.diff).toContain("-old");
+		});
+
+		it("prefers a dangling symlink named as written over another spelling", async () => {
+			const dangling = join(tmpDir, "dangling\u00A0link.txt");
+			symlinkSync(join(tmpDir, "missing-target.txt"), dangling);
+			writeFile("dangling link.txt", "old\n");
+			const result = await buildDiff(
+				"edit",
+				{ path: dangling, oldText: "old", newText: "new" },
+				tmpDir,
+			);
+			expect(result?.path).toBe(dangling);
+		});
+
+		it.skipIf(process.getuid?.() === 0)(
+			"stops on a non-absence probe error and keys the as-written candidate",
+			async () => {
+				const locked = join(tmpDir, "locked\u00A0dir");
+				mkdirSync(locked);
+				mkdirSync(join(tmpDir, "locked dir"));
+				writeFile("locked dir/file.txt", "old\n");
+				chmodSync(locked, 0o000);
+				try {
+					const written = join(locked, "file.txt");
+					const result = await buildDiff(
+						"edit",
+						{ path: written, oldText: "old", newText: "new" },
+						tmpDir,
+					);
+					expect(result?.path).toBe(written);
+				} finally {
+					chmodSync(locked, 0o755);
+				}
+			},
+		);
+	});
+});
+
+describe("win32 path identity (pi parity)", () => {
+	function withWin32(fn: () => void): void {
+		const original = Object.getOwnPropertyDescriptor(process, "platform");
+		Object.defineProperty(process, "platform", {
+			value: "win32",
+			configurable: true,
+		});
+		try {
+			fn();
+		} finally {
+			if (original) Object.defineProperty(process, "platform", original);
+		}
+	}
+
+	// Like withWin32, but the platform stays stubbed across awaits.
+	async function withWin32Async(fn: () => Promise<void>): Promise<void> {
+		const original = Object.getOwnPropertyDescriptor(process, "platform");
+		Object.defineProperty(process, "platform", {
+			value: "win32",
+			configurable: true,
+		});
+		try {
+			await fn();
+		} finally {
+			if (original) Object.defineProperty(process, "platform", original);
+		}
+	}
+
+	it("converts a WSL /mnt drive path to Windows form", () => {
+		withWin32(() => {
+			expect(normalizePath("/mnt/c/Users/x.lua")).toBe("C:\\Users\\x.lua");
+		});
+	});
+
+	it("keeps result.path cased for access and display", async () => {
+		await withWin32Async(async () => {
+			const file = writeFile("Mixed.TXT", "old\n");
+			const result = await buildDiff(
+				"edit",
+				{ path: file, oldText: "old", newText: "new" },
+				tmpDir,
+			);
+			expect(result?.path).toBe(file);
+			expect(result?.diff).toContain("-old");
+		});
+	});
+
+	it("converts a Git Bash /c/foo drive path to Windows form", () => {
+		withWin32(() => {
+			expect(normalizePath("/c/foo")).toBe("C:\\foo");
+		});
+	});
+
+	it("case-folds Windows paths to the same comparison key", () => {
+		withWin32(() => {
+			expect(getPathComparisonKey("C:\\Foo")).toBe(
+				getPathComparisonKey("c:\\foo"),
+			);
+		});
+	});
+
+	it("expands ~\\name on win32", () => {
+		withWin32(() => {
+			const normalized = normalizePath("~\\name");
+			expect(normalized.startsWith(homedir())).toBe(true);
+			expect(normalized).toContain("name");
+		});
 	});
 });

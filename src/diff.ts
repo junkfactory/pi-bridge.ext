@@ -6,9 +6,9 @@
  * in the TUI and to send to Neovim for the floating approval prompt.
  */
 
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, posix, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { generateUnifiedPatch } from "@earendil-works/pi-coding-agent";
 import type { ApprovalTool } from "./protocol.js";
@@ -42,37 +42,149 @@ export type WriteInput = { path: string; content: string };
 export type DiffInput = EditInput | WriteInput;
 
 /**
- * Unicode space variants pi collapses to a plain space. Copied verbatim from
- * `UNICODE_SPACES` in dist/utils/paths.js (pi 1.5.2).
+ * Mirrors pi 1.11.0 dist/utils/paths.js `normalizeWindowsShellPath`: converts
+ * Git Bash, MSYS, Cygwin, and WSL drive paths to native Windows form.
  */
-const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+function normalizeWindowsShellPath(filePath: string): string {
+	if (
+		!filePath.startsWith("/") ||
+		filePath.startsWith("//") ||
+		filePath.includes("\\")
+	)
+		return filePath;
+	const match = filePath.match(/^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i);
+	if (!match) return filePath;
+	const suffix = match[2]?.replaceAll("/", "\\");
+	return `${match[1].toUpperCase()}:\\${suffix ?? ""}`;
+}
 
 /**
- * Canonicalize `input.path` to pi's own file identity: unicode-space
- * collapse, `@`-prefix strip, tilde expansion, `file://` URL decoding,
- * resolve against `cwd` (absolute inputs included), then `realpath` with the
- * resolved absolute as the ENOENT fallback.
- *
- * Mirrors pi's `normalizePath` with
- * `{ normalizeUnicodeSpaces: true, stripAtPrefix: true }` (dist/utils/paths.js,
- * called by `resolveToCwd` in dist/core/tools/path-utils.js) and
- * `getMutationQueueKey` (dist/core/tools/file-mutation-queue.js).
+ * Mirrors pi 1.11.0 dist/utils/paths.js `normalizePath`: shell path conversion
+ * on win32, tilde expansion (`~/` always, `~\` on win32), then `file://` URL
+ * decoding. Leading `@` and Unicode spaces stay as written.
  */
-function canonicalPath(path: string, cwd: string): string {
-	// Order matches pi: unicode spaces, then `@` strip, then tilde, then
-	// `file://` — all before resolving against `cwd`.
-	let p = path.replace(UNICODE_SPACES, " ");
-	if (p.startsWith("@")) p = p.slice(1);
+export function normalizePath(path: string): string {
+	const normalized =
+		process.platform === "win32" ? normalizeWindowsShellPath(path) : path;
 	const home = homedir();
-	if (p === "~") p = home;
-	else if (p.startsWith("~/")) p = join(home, p.slice(2));
-	else if (/^file:\/\//.test(p)) p = fileURLToPath(p);
-	const abs = resolve(cwd, p);
+	if (normalized === "~") return home;
+	if (
+		normalized.startsWith("~/") ||
+		(process.platform === "win32" && normalized.startsWith("~\\"))
+	)
+		return join(home, normalized.slice(2));
+	if (/^file:\/\//.test(normalized)) return fileURLToPath(normalized);
+	return normalized;
+}
+
+/**
+ * Mirrors pi 1.11.0 dist/utils/paths.js `getPathComparisonKey`: the resolved
+ * absolute path, case-folded on win32. Reads `process.platform` at call time so
+ * tests can simulate Windows.
+ */
+export function getPathComparisonKey(path: string): string {
+	const pathApi = process.platform === "win32" ? win32 : posix;
+	const resolvedPath = pathApi.resolve(path);
+	return pathApi === win32 ? resolvedPath.toLowerCase() : resolvedPath;
+}
+
+/**
+ * Unicode space variants pi's edit lookup may spell a path with, collapsed
+ * to plain spaces. Mirrors `UNICODE_SPACES` in pi 1.11.0
+ * dist/core/tools/path-utils.js (`forms`).
+ */
+const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+const NARROW_NO_BREAK_SPACE = "\u202F";
+
+/**
+ * `path` and the spellings macOS gives names a model types otherwise: a
+ * narrow no-break space before AM/PM in screenshot names, decomposed (NFD)
+ * accents, and a curly apostrophe. NFD is only looked up, never written.
+ * Mirrors `variants()` in pi 1.11.0 dist/core/tools/path-utils.js.
+ */
+function variants(path: string): string[] {
+	const decomposed = path.normalize("NFD");
+	return [
+		path,
+		path.replace(/ (AM|PM)\./gi, `${NARROW_NO_BREAK_SPACE}$1.`),
+		decomposed,
+		path.replace(/'/g, "\u2019"),
+		decomposed.replace(/'/g, "\u2019"),
+	];
+}
+
+/**
+ * `path`'s variants, then those of `path` with its Unicode spaces as plain
+ * ones — the order pi's edit lookup tries. Mirrors `forms()` in pi 1.11.0
+ * dist/core/tools/path-utils.js.
+ */
+function forms(path: string): string[] {
+	return [...variants(path), ...variants(path.replace(UNICODE_SPACES, " "))];
+}
+
+/**
+ * The cased access/display path: realpath when the entry resolves, the
+ * resolved path otherwise. Never case-fold: pi's own doc says the
+ * comparison key is "Use only for comparison, never for display or
+ * filesystem access" (dist/utils/paths.js).
+ */
+function accessPath(abs: string): string {
 	try {
 		return realpathSync(abs);
 	} catch {
 		return abs;
 	}
+}
+
+/**
+ * Canonicalize `input.path` to pi's own file identity: `normalizePath`,
+ * resolve against the normalized `cwd` (absolute inputs included), then the
+ * cased access path (realpath when the entry exists, resolved path on
+ * ENOENT). The result is for access and display; identity comparisons (the
+ * gate's per-file memory, src/approval.ts) go through `getPathComparisonKey`.
+ *
+ * `lookupExisting` (the `edit` tool) mirrors pi's `readCandidates`
+ * (pi 1.11.0 dist/core/tools/path-utils.js): as-written first, then the
+ * macOS spelling variants, then the path with its Unicode spaces as plain
+ * ones — the first candidate whose `lstat` entry resolves wins (a dangling
+ * symlink is an entry), a probe error other than ENOENT stops the search and
+ * the gate keys the as-written candidate — a deliberate choice; pi's
+ * `findExisting` instead fails with the errored candidate (`kind: "failed"`),
+ * and the as-written one is the fallback when none exists. A `file://` URL is
+ * decoded before the
+ * variants run; pi varies the URL's decoded path name-by-name, which yields
+ * the same absolute decoded candidates as varying the decoded path here.
+ * `write` keys the path as written (pi's write tool takes it as given).
+ */
+function canonicalPath(
+	path: string,
+	cwd: string,
+	lookupExisting: boolean,
+): string {
+	const normalizedCwd = normalizePath(cwd);
+	const toAbs = (spelling: string): string => {
+		const normalized = normalizePath(spelling);
+		return isAbsolute(normalized)
+			? resolve(normalized)
+			: resolve(normalizedCwd, normalized);
+	};
+	if (!lookupExisting) return accessPath(toAbs(path));
+	const base = /^file:\/\//.test(path) ? fileURLToPath(path) : path;
+	let first: string | undefined;
+	for (const spelling of forms(base)) {
+		const abs = toAbs(spelling);
+		if (first === undefined) first = abs;
+		try {
+			lstatSync(abs);
+			return accessPath(abs);
+		} catch (error) {
+			// pi 1.11.0 `isAbsence` (dist/core/tools/path-utils.js) treats only
+			// ENOENT as absence; other errors (ENOTDIR, EACCES, …) stop the lookup.
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+			break;
+		}
+	}
+	return accessPath(first ?? toAbs(path));
 }
 
 /**
@@ -164,7 +276,7 @@ export async function buildDiff(
 ): Promise<BuildDiffResult | null> {
 	if (typeof input?.path !== "string" || input.path.length === 0) return null;
 
-	const absPath = canonicalPath(input.path, cwd);
+	const absPath = canonicalPath(input.path, cwd, toolName === "edit");
 
 	if (toolName === "write") {
 		const write = input as WriteInput;

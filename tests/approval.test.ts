@@ -18,6 +18,20 @@ import type { ApprovalTool } from "../src/protocol.js";
 
 const TOOL: ApprovalTool = "edit";
 
+// Stub process.platform to win32 across awaits; restores in all paths.
+async function withWin32(fn: () => Promise<void>): Promise<void> {
+	const original = Object.getOwnPropertyDescriptor(process, "platform");
+	Object.defineProperty(process, "platform", {
+		value: "win32",
+		configurable: true,
+	});
+	try {
+		await fn();
+	} finally {
+		if (original) Object.defineProperty(process, "platform", original);
+	}
+}
+
 function args(
 	overrides?: Partial<
 		Parameters<ReturnType<typeof createGate>["requestApproval"]>[0]
@@ -55,6 +69,25 @@ describe("createGate — per-file memory", () => {
 		const r2 = await requestResult(gate, args({ path: "/tmp/a.ts" }));
 		expect(r2).toBe("all");
 		expect(broadcast.mock.calls.length).toBe(before);
+	});
+
+	it("matches the 'all' memory case-insensitively on win32", async () => {
+		await withWin32(async () => {
+			const broadcast = vi.fn();
+			const gate = createGate({ broadcast });
+
+			const p1 = gate.requestApproval(args({ path: "C:\\Foo\\a.ts" }));
+			await waitForCall(broadcast);
+			const id = extractId(broadcast);
+			gate.handleResponse(id, "all");
+			expect((await p1).result).toBe("all");
+
+			// Same file, different case: resolved from memory, no broadcast.
+			const before = broadcast.mock.calls.length;
+			const r2 = await requestResult(gate, args({ path: "c:\\foo\\A.ts" }));
+			expect(r2).toBe("all");
+			expect(broadcast.mock.calls.length).toBe(before);
+		});
 	});
 
 	it("does not remember 'yes' for a file", async () => {

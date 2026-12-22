@@ -27,6 +27,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { getPathComparisonKey } from "./diff.js";
 import {
 	type ApprovalDecision,
 	type ApprovalTool,
@@ -116,6 +117,10 @@ export function createGate(opts: CreateGateOptions): Gate {
 
 	/** Per-file "a" memory. Cleared by `reset()`. */
 	const approvedFiles = new Set<string>();
+	// Memory is keyed by pi's comparison key (case-folded on win32 only), so
+	// a request spelled differently still hits the same file's memory; the
+	// key is never used for display or filesystem access.
+	const approvalKey = (path: string): string => getPathComparisonKey(path);
 	/**
 	 * Every enqueued request, keyed by id, so a decision that arrives
 	 * while the request is still queued (only the pi prompt can answer a
@@ -159,7 +164,7 @@ export function createGate(opts: CreateGateOptions): Gate {
 	): Promise<ApprovalRequestOutcome> => {
 		// Per-file "all" memory short-circuits before queueing — no id, no
 		// broadcast (the original request was already approved forever).
-		if (approvedFiles.has(args.path)) {
+		if (approvedFiles.has(approvalKey(args.path))) {
 			return Promise.resolve({ id: "", result: "all" });
 		}
 
@@ -209,7 +214,7 @@ export function createGate(opts: CreateGateOptions): Gate {
 
 			// Defensive: even if a path was approved between queueing and
 			// starting, short-circuit here.
-			if (approvedFiles.has(args.path)) {
+			if (approvedFiles.has(approvalKey(args.path))) {
 				registered.delete(id);
 				resolveOuter({ id: "", result: "all" });
 				return;
@@ -288,7 +293,7 @@ export function createGate(opts: CreateGateOptions): Gate {
 			// decision was Esc ("cancelled"): the user never approved this
 			// path, so a late answer must not approve it forever.
 			if (decision === "all" && entry.decided !== "cancelled") {
-				approvedFiles.add(entry.path);
+				approvedFiles.add(approvalKey(entry.path));
 			}
 			log(`approval: late answer for settled id ${id} (${decision})`);
 			return;
@@ -296,7 +301,7 @@ export function createGate(opts: CreateGateOptions): Gate {
 		entry.decided = decision;
 		// Remember the path so future edits to the same file are
 		// auto-approved — even when this request is still queued.
-		if (decision === "all") approvedFiles.add(entry.path);
+		if (decision === "all") approvedFiles.add(approvalKey(entry.path));
 		// Only the current head can settle right now; a queued request
 		// keeps its decision and `runOne` applies it without broadcasting.
 		if (pending?.id === id) pending.resolve(decision);
@@ -339,7 +344,8 @@ export function createGate(opts: CreateGateOptions): Gate {
 		queueTail = Promise.resolve();
 	};
 
-	const hasApproval = (path: string): boolean => approvedFiles.has(path);
+	const hasApproval = (path: string): boolean =>
+		approvedFiles.has(approvalKey(path));
 
 	return {
 		requestApproval,

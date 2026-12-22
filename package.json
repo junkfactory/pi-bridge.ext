@@ -16,7 +16,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.0.0",
-    "@earendil-works/pi-coding-agent": "1.7.0",
+    "@earendil-works/pi-coding-agent": "1.11.0",
     "@types/node": "^26.4.1",
     "typebox": "^1.4.7",
     "typescript": "^5.8.0",
